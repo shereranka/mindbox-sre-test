@@ -1,0 +1,171 @@
+# Пространство имён для приложения (чтобы изолировать от других сервисов)
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: mindbox-sre-test
+---
+# Сервис (точка входа к подам внутри кластера)
+apiVersion: v1
+kind: Service
+metadata:
+  name: webapp
+  namespace: mindbox-sre-test
+  labels:
+    app: webapp
+spec:
+  type: ClusterIP        # доступно только внутри кластера
+  selector:
+    app: webapp
+  ports:
+    - name: http
+      port: 80           # внешний порт сервиса
+      targetPort: 8080   # порт внутри контейнера
+---
+# Деплоймент (описывает поды приложения)
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: webapp
+  namespace: mindbox-sre-test
+  labels:
+    app: webapp
+spec:
+  replicas: 2            # минимум 2 пода для отказоустойчивости
+  revisionHistoryLimit: 2
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 0  # при обновлении не теряем доступность
+      maxSurge: 25%      # можно временно поднять +25% подов
+  selector:
+    matchLabels:
+      app: webapp
+  template:
+    metadata:
+      labels:
+        app: webapp
+    spec:
+      terminationGracePeriodSeconds: 30   # время на завершение работы при остановке
+      # Распределяем поды по зонам и нодам, чтобы не оказались вместе
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: topology.kubernetes.io/zone
+          whenUnsatisfiable: DoNotSchedule
+          labelSelector:
+            matchLabels:
+              app: webapp
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: DoNotSchedule
+          labelSelector:
+            matchLabels:
+              app: webapp
+
+      # Не желательно запускать 2 пода на одной ноде
+      affinity:
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              podAffinityTerm:
+                labelSelector:
+                  matchLabels:
+                    app: webapp
+                topologyKey: kubernetes.io/hostname
+
+      containers:
+        - name: webapp
+          image: ghcr.io/example/webapp:latest   # замени на свой образ
+          ports:
+            - containerPort: 8080
+              name: http
+          resources:
+            requests:
+              cpu: "100m"     # нужно постоянно ~0.1 CPU
+              memory: "128Mi" # нужно постоянно ~128Мб памяти
+            limits:
+              cpu: "2"        # на старте может сожрать до 2 CPU
+              memory: "256Mi" # небольшой запас по памяти
+
+          # Проверка "жив ли под"
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            periodSeconds: 10
+            timeoutSeconds: 2
+            failureThreshold: 3
+
+          # Проверка "готов ли под принимать трафик"
+          readinessProbe:
+            httpGet:
+              path: /ready
+              port: http
+            periodSeconds: 5
+            timeoutSeconds: 2
+            failureThreshold: 3
+
+          # Проверка "успел ли под нормально запуститься"
+          startupProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            periodSeconds: 2
+            failureThreshold: 6   # ждём до ~12 секунд
+
+          # Даем 10 секунд на завершение запросов перед выключением
+          lifecycle:
+            preStop:
+              exec:
+                command: ["/bin/sh", "-c", "sleep 10"]
+---
+# Автоскейлер (HPA) — регулирует количество подов по нагрузке
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: webapp
+  namespace: mindbox-sre-test
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: webapp
+  minReplicas: 2    # минимум 2 пода всегда
+  maxReplicas: 8    # максимум 8 подов при высокой нагрузке
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target:
+          type: Utilization
+          averageUtilization: 60   # если CPU > 60% — добавляем поды
+  behavior:
+    scaleUp:
+      stabilizationWindowSeconds: 0
+      selectPolicy: Max
+      policies:
+        - type: Percent
+          value: 200
+          periodSeconds: 60
+        - type: Pods
+          value: 4
+          periodSeconds: 60
+    scaleDown:
+      stabilizationWindowSeconds: 300   # ждём 5 минут перед уменьшением
+      selectPolicy: Max
+      policies:
+        - type: Percent
+          value: 50
+          periodSeconds: 60
+---
+# PDB (Pod Disruption Budget) — гарантирует доступность при обновлениях
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: webapp
+  namespace: mindbox-sre-test
+spec:
+  selector:
+    matchLabels:
+      app: webapp
+  maxUnavailable: 1   # одновременно может упасть только 1 под
+
